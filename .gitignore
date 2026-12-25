@@ -1,0 +1,11 @@
+/固件/Device/
+/固件/Build/
+/固件/DebugConfig/
+/固件/RTE/
+*.uvoptx
+*.uvguix.*
+*.lst
+*.o
+*.d
+__pycache__/
+/正式固件/*.axf

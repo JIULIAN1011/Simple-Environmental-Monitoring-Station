@@ -1,0 +1,1 @@
+4d076a6bacb3b57a4439e637a0ce37d39af9e667c45165eae8b95f9ac62e100c  EnvLogger_V1_DualAlarm.hex

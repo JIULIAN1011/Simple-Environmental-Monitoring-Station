@@ -24,9 +24,12 @@ typedef struct {
     uint8_t brightness, flags;
 } LogReading;
 
+enum { LOG_READ_BATCH_SLOTS = 4, LOG_RECORD_BYTES = 16 };
+
 typedef struct {
     uint16_t slot, remaining;
-    uint8_t sector, sectors_left;
+    uint8_t sector, sectors_left, buffered_slots;
+    uint8_t batch[LOG_READ_BATCH_SLOTS * LOG_RECORD_BYTES];
 } LogReader;
 
 typedef enum { LOG_READ_WAIT, LOG_READ_ITEM, LOG_READ_END, LOG_READ_ERROR } LogReadResult;

@@ -4,9 +4,11 @@
 #include <string.h>
 
 enum {
-    SECTOR_SIZE = 4096, PAGE_SIZE = 256, RECORD_SIZE = 16,
+    SECTOR_SIZE = 4096, PAGE_SIZE = 256, RECORD_SIZE = LOG_RECORD_BYTES,
     RECORDS_PER_SECTOR = SECTOR_SIZE / RECORD_SIZE,
-    SECTOR_COUNT = 10, SETTING_TYPE = 0x51, LOG_TYPE = 0x4c
+    SECTOR_COUNT = 10, FIRST_LOG_SECTOR = 2,
+    LOG_BITMAP_BYTES = (RECORDS_PER_SECTOR + 7) / 8,
+    SETTING_TYPE = 0x51, LOG_TYPE = 0x4c
 };
 
 typedef struct {
@@ -23,7 +25,8 @@ typedef struct {
 
 static Sector sectors[SECTOR_COUNT];
 static Journal settings = { .first = 0, .end = 2, .type = SETTING_TYPE };
-static Journal logs = { .first = 2, .end = SECTOR_COUNT, .type = LOG_TYPE };
+static Journal logs = { .first = FIRST_LOG_SECTOR, .end = SECTOR_COUNT, .type = LOG_TYPE };
+static uint8_t log_bitmap[SECTOR_COUNT - FIRST_LOG_SECTOR][LOG_BITMAP_BYTES];
 static uint32_t base;
 static uint8_t saved_limit;
 static uint8_t saved_high_limit;
@@ -143,6 +146,16 @@ static uint32_t sector_address(uint8_t sector)
     return base + (uint32_t)sector * SECTOR_SIZE;
 }
 
+static bool log_slot_valid(uint8_t sector, unsigned slot)
+{
+    return (log_bitmap[sector - FIRST_LOG_SECTOR][slot / 8u] & (1u << (slot % 8u))) != 0u;
+}
+
+static void mark_log_slot(uint8_t sector, unsigned slot)
+{
+    log_bitmap[sector - FIRST_LOG_SECTOR][slot / 8u] |= (uint8_t)(1u << (slot % 8u));
+}
+
 static bool scan(Journal *journal)
 {
     uint8_t page[PAGE_SIZE];
@@ -161,6 +174,7 @@ static bool scan(Journal *journal)
                 if (record[0] != 0u || record_crc(record) != read_le(record + 14, 2)) continue;
                 if (journal->type == SETTING_TYPE && (record[3] < 1u || record[3] > 95u)) continue;
 
+                if (journal->type == LOG_TYPE) mark_log_slot(sector, sectors[sector].next - 1u);
                 ++sectors[sector].valid;
                 const uint32_t sequence = read_le(record + 4, 4);
                 const uint32_t delta = sequence - journal->newest_sequence;
@@ -294,7 +308,10 @@ void store_poll(uint32_t now)
             healthy = false;
             break;
         }
-        if (journal->type == LOG_TYPE) log_count -= sector->valid;
+        if (journal->type == LOG_TYPE) {
+            log_count -= sector->valid;
+            memset(log_bitmap[operation.sector - FIRST_LOG_SECTOR], 0, LOG_BITMAP_BYTES);
+        }
         *sector = (Sector){0};
         healthy = write_body(now);
         break;
@@ -310,6 +327,7 @@ void store_poll(uint32_t now)
         healthy = flash_read(operation.address, record, RECORD_SIZE) &&
                   memcmp(record, operation.data, RECORD_SIZE) == 0;
         if (healthy) {
+            if (journal->type == LOG_TYPE) mark_log_slot(operation.sector, sector->next);
             ++sector->next;
             ++sector->valid;
             journal->has_record = true;
@@ -335,6 +353,7 @@ bool store_read_begin(LogReader *reader, uint16_t count)
     reader->slot = sectors[reader->sector].next;
     reader->remaining = count < log_count ? count : log_count;
     reader->sectors_left = logs.end - logs.first;
+    reader->buffered_slots = 0;
     return true;
 }
 
@@ -350,13 +369,29 @@ LogReadResult store_read_next(LogReader *reader, LogReading *reading)
             reader->slot = sectors[reader->sector].next;
             continue;
         }
-        uint8_t record[RECORD_SIZE];
-        const uint32_t address = sector_address(reader->sector) +
-                                 (uint32_t)--reader->slot * RECORD_SIZE;
-        if (!flash_read(address, record, RECORD_SIZE)) {
-            healthy = false;
-            return LOG_READ_ERROR;
+        if (reader->buffered_slots == 0u) {
+            if (!log_slot_valid(reader->sector, reader->slot - 1u)) {
+                --reader->slot;
+                continue;
+            }
+            unsigned limit = LOG_READ_BATCH_SLOTS;
+            if (limit > reader->remaining) limit = reader->remaining;
+            if (limit > reader->slot) limit = reader->slot;
+            unsigned slots = 1;
+            while (slots < limit && log_slot_valid(reader->sector, reader->slot - 1u - slots)) {
+                ++slots;
+            }
+            const uint32_t address = sector_address(reader->sector) +
+                                     (reader->slot - slots) * RECORD_SIZE;
+            if (!flash_read(address, reader->batch, slots * RECORD_SIZE)) {
+                healthy = false;
+                return LOG_READ_ERROR;
+            }
+            reader->buffered_slots = (uint8_t)slots;
         }
+        /* SPI reads in ascending address order; export newest first. */
+        --reader->slot;
+        const uint8_t *record = &reader->batch[--reader->buffered_slots * RECORD_SIZE];
         if (record[0] != 0u || record[1] != LOG_TYPE ||
             record_crc(record) != read_le(record + 14, 2)) continue;
         const uint32_t counts = read_le(record + 11, 3);

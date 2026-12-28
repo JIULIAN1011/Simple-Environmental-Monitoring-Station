@@ -1,10 +1,28 @@
-# 简易环境监测站V1.0 / Simple Environmental Monitoring Station V1.0
+# 简易环境监测站V1.1 / Simple Environmental Monitoring Station V1.1
 
 [中文](#中文) | [English](#english)
 
 ## 中文
 
 基于 STM32F103C8T6 的桌面环境监测站，使用 Keil MDK、ST-LINK 和外部 SPI Flash。最终双阈值固件已完成实物和串口快速验收。
+
+## V1.1 · Flash 读取优化与设计创新
+
+**核心思路：从逐条查验转为有效性预索引，再合并连续读事务。**
+
+- **有效记录位图（Validity bitmap）**：启动扫描时根据提交标记、记录类型和 CRC 重建 RAM 位图。每个 16 字节日志槽只需 1 bit；8 个日志扇区共占 256 字节。提交确认后设置对应位，擦除成功后清除该扇区的位图。
+- **自适应批量读取（Adaptive batched reads）**：沿位图从最新记录逆向查找，将相邻的有效槽合并为最多 4 条的一次 SPI 连续读（64 字节缓存），跳过无效槽，在 RAM 中逆序输出并再次检查 CRC。
+- **组合创新与取舍**：把有效性判断从每次导出前移至启动及写入维护阶段，再以有效槽的连续性决定读长，减少无效数据搬运、地址命令与片选开销。不增加 Flash 元数据写入，不改变旧版记录格式，兼顾掉电恢复、内存约束与向后兼容。
+
+### 性能验证（20 条记录，中位耗时）
+
+| 场景 | 对照方案 → 优化方案 | 耗时减少 |
+| --- | --- | --- |
+| 连续有效记录，逐条读 → 四条批读（10 次/组） | 5.493 → 4.627 ms，SPI 读取 20 → 5 次 | 15.8% |
+| 有效/无效槽交替，批读 → 位图 + 批读（10 次/组） | 9.139 → 5.380 ms，数据读取 640 → 320 B | 41.1% |
+| 完整 UART 导出（9 次/组，动态日志） | 80.662 → 80.483 ms | 0.2% |
+
+底层读取对比与完整串口导出须区别看待；在连续有效记录场景，位图额外收益很小。实测表明组合方案尤其适合存在无效槽的稀疏日志场景，并非提高 SPI 物理时钟。V1.1 主机测试覆盖启动扫描、成功/失败提交、扇区擦除与读取顺序；板上已完成烧录校验和快速导出。未进行长时间耐久测试。
 
 ## 功能
 - 温度估算、相对光照采集：16 次 ADC 平均，每 250 ms 更新；OLED 中文双列显示。
@@ -30,7 +48,7 @@
 ## 构建与烧录
 1. 安装 Keil MDK（验证使用 Arm Compiler 6.24）、Keil STM32F1xx DFP 2.4.1、ARM CMSIS 5.9.0，ST-LINK 驱动。第三方 SDK 不随仓库上传。
 2. 在项目根目录运行 `powershell -ExecutionPolicy Bypass -File .\准备Keil环境.ps1 -KeilRoot D:\keil -Build`（按实际安装路径修改）。脚本仅在本地复制依赖并构建，不烧录。生成文件位于 `固件/Build`。
-3. 用 Keil 打开 `固件/EnvLogger_BringUp.uvprojx`；确认目标 STM32F103C8 与烧录算法、ST-LINK、SWD 设置。可直接使用 `正式固件/EnvLogger_V1_DualAlarm.hex`，也可用工程自行编译。正式固件的 SHA256 记录在同目录。
+3. 用 Keil 打开 `固件/EnvLogger_BringUp.uvprojx`；确认目标 STM32F103C8 与烧录算法、ST-LINK、SWD 设置。可直接使用 `正式固件/EnvLogger_V1.1_DualAlarm.hex`，也可用工程自行编译。正式固件的 SHA256 记录在同目录。
 4. 上电观察 OLED，按键切换阈值，旋钮调整，分别触发低光与高温报警；不要擦除外部 Flash 存储区。
 
 ## 串口（UART）
@@ -48,6 +66,24 @@ CH340 串口号以设备管理器为准；115200、8N1，命令以换行结束�
 ## English
 
 A desktop environmental monitoring station based on the STM32F103C8T6, developed with Keil MDK, ST-LINK and external SPI flash. The final dual-threshold firmware passed on-device functional acceptance and a quick serial verification.
+
+### V1.1 · Flash read optimization and design contribution
+
+**Core idea: replace record-by-record probing with a precomputed validity index and coalesced sequential reads.**
+
+- **Validity bitmap:** Rebuild a RAM bitmap from commit markers, record types and CRC checks during startup. A 16-byte log slot requires one bit; eight log sectors use 256 bytes in total. Set the bit only after a verified commit and clear the sector bitmap after a verified erase.
+- **Adaptive batched reads:** Traverse the bitmap newest-first, skip invalid slots and coalesce up to four adjacent valid records into one sequential SPI read (64-byte buffer). Return records in reverse address order and recheck their CRC.
+- **Combined design contribution:** Move validity checks to startup and commit-time maintenance, then select read length based on contiguous valid slots. This reduces redundant data transfer, address commands and chip-select overhead without extra on-flash metadata writes or changing the existing record format, preserving backward compatibility and power-loss recovery.
+
+### Measured performance (20 records, median latency)
+
+| Scenario | Baseline → optimized | Latency reduction |
+| --- | --- | --- |
+| Contiguous records, one-slot → four-slot reads (10 runs/group) | 5.493 → 4.627 ms; 20 → 5 SPI reads | 15.8% |
+| Alternating valid/invalid slots, batching → bitmap + batching (10 runs/group) | 9.139 → 5.380 ms; 640 → 320 B read | 41.1% |
+| End-to-end UART export (9 runs/group, evolving log) | 80.662 → 80.483 ms | 0.2% |
+
+The measured gains concern the storage read path, not the SPI clock rate. The bitmap adds little benefit to fully contiguous records, while sparse logs benefit substantially. Host checks cover startup scanning, successful and failed commits, sector erase and dump ordering; on-device programming verification and a quick export check passed. Long-duration endurance is not yet tested.
 
 ### Features
 
@@ -76,7 +112,7 @@ Disconnect power before wiring. Confirm module voltages and whether the ST-LINK 
 
 1. Install Keil MDK (tested with Arm Compiler 6.24), Keil STM32F1xx DFP 2.4.1, ARM CMSIS 5.9.0 and the ST-LINK driver. Third-party SDK files are not included.
 2. From the project root, run `powershell -ExecutionPolicy Bypass -File .\准备Keil环境.ps1 -KeilRoot D:\keil -Build`, adjusting the installation path as needed. This script prepares local dependencies and builds the firmware without flashing. Outputs are written to `固件/Build`.
-3. Open `固件/EnvLogger_BringUp.uvprojx` in Keil and verify the STM32F103C8 target, flash algorithm and ST-LINK/SWD settings. Flash the prebuilt `正式固件/EnvLogger_V1_DualAlarm.hex` or build your own firmware. Its SHA256 checksum is provided next to the released HEX file.
+3. Open `固件/EnvLogger_BringUp.uvprojx` in Keil and verify the STM32F103C8 target, flash algorithm and ST-LINK/SWD settings. Flash the prebuilt `正式固件/EnvLogger_V1.1_DualAlarm.hex` or build your own firmware. Its SHA256 checksum is provided next to the released HEX file.
 4. Power on the board, check the OLED, switch threshold modes with the button, adjust with the encoder and test both alerts. Do not erase the external flash data area.
 
 ### Serial interface (UART)

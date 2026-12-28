@@ -1,1 +1,2 @@
 4d076a6bacb3b57a4439e637a0ce37d39af9e667c45165eae8b95f9ac62e100c  EnvLogger_V1_DualAlarm.hex
+33293f6acff602b6f1e04e960e2263d45f2446e90661537d88901fa3eb53e222  EnvLogger_V1.1_DualAlarm.hex

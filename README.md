@@ -14,12 +14,23 @@
 - **自适应批量读取（Adaptive batched reads）**：沿位图从最新记录逆向查找，将相邻的有效槽合并为最多 4 条的一次 SPI 连续读（64 字节缓存），跳过无效槽，在 RAM 中逆序输出并再次检查 CRC。
 - **组合创新与取舍**：把有效性判断从每次导出前移至启动及写入维护阶段，再以有效槽的连续性决定读长，减少无效数据搬运、地址命令与片选开销。不增加 Flash 元数据写入，不改变旧版记录格式，兼顾掉电恢复、内存约束与向后兼容。
 
+### 成本比值推导：何时合读，何时分读？
+
+将一次读请求的固定开销记为 C_req，将读取一个 16 B 槽的增量开销记为 C_slot。若合读可以减少 ΔN 次请求，却需要额外读取 G 个无效槽，则：
+
+- 读成本近似模型：T ≈ N × C_req + S × C_slot，其中 N 为读请求数，S 为读取槽数（含无效槽）。
+- 合读条件：G × C_slot < ΔN × C_req，即 ΔN > G × (C_slot / C_req)。
+- 连续记录对照中，同读 320 B，20 次请求与 5 次请求的中位差约 865.7 µs，估算 C_req ≈ 57.7 µs；由批读耗时反推 C_slot ≈ 216.9 µs，成本比值约为 3.76（≈3.8）。这些是当前软硬件配置的经验估计，不是通用 Flash 常数。
+
+因此，额外读一个无效槽，至少要节省四次请求才可能划算；本项目每批最多四槽，即使合并四次单格读也最多节省三次请求。故用位图在运行时直接执行“连续有效则合读，遇无效则跳过”，不必引入除法或额外动态决策成本。该规则来自成本模型与板上对照，而不只是减少 SPI 调用次数的直觉。
+
 ### 性能验证（20 条记录，中位耗时）
 
 | 场景 | 对照方案 → 优化方案 | 耗时减少 |
 | --- | --- | --- |
 | 连续有效记录，逐条读 → 四条批读（10 次/组） | 5.493 → 4.627 ms，SPI 读取 20 → 5 次 | 15.8% |
 | 有效/无效槽交替，批读 → 位图 + 批读（10 次/组） | 9.139 → 5.380 ms，数据读取 640 → 320 B | 41.1% |
+| 模拟单槽间隔，跨无效槽合读 → 跳过无效槽分读（10 次/组） | 6.913 → 5.377 ms，SPI 读取 10 → 20 次，数据 480 → 320 B | 22.2% |
 | 完整 UART 导出（9 次/组，动态日志） | 80.662 → 80.483 ms | 0.2% |
 
 底层读取对比与完整串口导出须区别看待；在连续有效记录场景，位图额外收益很小。实测表明组合方案尤其适合存在无效槽的稀疏日志场景，并非提高 SPI 物理时钟。V1.1 主机测试覆盖启动扫描、成功/失败提交、扇区擦除与读取顺序；板上已完成烧录校验和快速导出。未进行长时间耐久测试。
@@ -75,12 +86,23 @@ A desktop environmental monitoring station based on the STM32F103C8T6, developed
 - **Adaptive batched reads:** Traverse the bitmap newest-first, skip invalid slots and coalesce up to four adjacent valid records into one sequential SPI read (64-byte buffer). Return records in reverse address order and recheck their CRC.
 - **Combined design contribution:** Move validity checks to startup and commit-time maintenance, then select read length based on contiguous valid slots. This reduces redundant data transfer, address commands and chip-select overhead without extra on-flash metadata writes or changing the existing record format, preserving backward compatibility and power-loss recovery.
 
+#### Cost-ratio derivation: when to merge reads or split them?
+
+Let C_req denote the fixed cost of a read request and C_slot the incremental cost of reading one 16-byte slot. If merging saves ΔN requests but fetches G additional invalid slots:
+
+- Approximate read cost: T ≈ N × C_req + S × C_slot, where N is request count and S is the number of slots read (including invalid slots).
+- Merge only if G × C_slot < ΔN × C_req, i.e. ΔN > G × (C_slot / C_req).
+- In the contiguous-record test, reading the same 320 B with 20 versus 5 requests differed by about 865.7 µs in median latency, giving C_req ≈ 57.7 µs. The batched latency implies C_slot ≈ 216.9 µs, so the cost ratio is approximately 3.76 (≈3.8). These are empirical estimates for the current hardware and driver, not universal flash constants.
+
+Reading one extra invalid slot would need to save at least four requests to pay off. With at most four slots per batch, merging four individual reads saves at most three requests. Thus the firmware uses the bitmap to merge consecutive valid slots and skip invalid ones, avoiding runtime division or additional dynamic decision overhead. The rule is grounded in the cost model and on-device comparison rather than merely minimizing request count.
+
 ### Measured performance (20 records, median latency)
 
 | Scenario | Baseline → optimized | Latency reduction |
 | --- | --- | --- |
 | Contiguous records, one-slot → four-slot reads (10 runs/group) | 5.493 → 4.627 ms; 20 → 5 SPI reads | 15.8% |
 | Alternating valid/invalid slots, batching → bitmap + batching (10 runs/group) | 9.139 → 5.380 ms; 640 → 320 B read | 41.1% |
+| Simulated single-slot gap, read across invalid slots → split reads (10 runs/group) | 6.913 → 5.377 ms; 10 → 20 SPI reads; 480 → 320 B | 22.2% |
 | End-to-end UART export (9 runs/group, evolving log) | 80.662 → 80.483 ms | 0.2% |
 
 The measured gains concern the storage read path, not the SPI clock rate. The bitmap adds little benefit to fully contiguous records, while sparse logs benefit substantially. Host checks cover startup scanning, successful and failed commits, sector erase and dump ordering; on-device programming verification and a quick export check passed. Long-duration endurance is not yet tested.
